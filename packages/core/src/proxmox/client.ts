@@ -550,11 +550,32 @@ export class ProxmoxClient {
   }
 
   /**
-   * Restore a VM from a PBS backup. This is the PVE 8+ restore endpoint
-   * (`POST /nodes/{node}/qemu/{vmid}/restore?backup=...`). The target VM
-   * must NOT exist (it is created by the task). The caller must ensure the
-   * VM name is unique and the node has enough resources — the task returns
-   * a UPID that the ticker polls to completion.
+   * PBS-backed storages configured in PVE, projected to the two fields
+   * restore needs (`storage` ID + target PBS `datastore`). The raw config
+   * can contain credentials/fingerprints, so nothing else leaves this method.
+   */
+  async pbsStorages(): Promise<Array<{ storage: string; datastore: string | null }>> {
+    const rows = await this.request<Array<Record<string, unknown>>>("/storage?type=pbs");
+    if (!Array.isArray(rows)) return [];
+    const out: Array<{ storage: string; datastore: string | null }> = [];
+    for (const row of rows) {
+      if (typeof row !== "object" || row === null) continue;
+      if (typeof row.storage !== "string" || !row.storage) continue;
+      out.push({
+        storage: row.storage,
+        datastore: typeof row.datastore === "string" && row.datastore ? row.datastore : null,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Restore a VM from a PBS backup archive into a (new, unused) VMID.
+   * PVE 8/9 exposes restore through the create endpoint (`POST /nodes/{node}/qemu`)
+   * with `archive` set to a storage backup volume ID such as
+   * `pbs-store:backup/vm/100/2026-10-28T12:00:00Z`. There is no
+   * `/qemu/{vmid}/restore` endpoint. The target VMID must not already exist;
+   * PVE runs the restore as a background task and returns its UPID.
    *
    * WHY this is in ProxmoxClient (not PBS client): restore is orchestrated
    * by the PVE node, which reads the PBS backup and creates the new VM. The
@@ -562,12 +583,19 @@ export class ProxmoxClient {
    */
   async restore(
     node: string,
-    opts: { vmid: number; backup: string; name?: string },
+    opts: { vmid: number; archive: string; name?: string },
   ): Promise<string> {
-    const query = `backup=${encodeURIComponent(opts.backup)}` + (opts.name ? `&name=${encodeURIComponent(opts.name)}` : "");
-    const result = await this.request<string>(`/nodes/${encodeURIComponent(node)}/qemu/${opts.vmid}/restore?${query}`, {
+    const body: Record<string, unknown> = {
+      vmid: opts.vmid,
+      archive: opts.archive,
+      // A restored VM is a new guest alongside the source VM; assign a fresh
+      // MAC address instead of duplicating the backup's original one.
+      unique: 1,
+    };
+    if (opts.name) body.name = opts.name;
+    const result = await this.request<string>(`/nodes/${encodeURIComponent(node)}/qemu`, {
       method: "POST",
-      body: {},
+      body,
     });
     return typeof result === "string" ? result : "";
   }

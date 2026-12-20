@@ -10,8 +10,9 @@ This document describes what is wired up and what remains.
 
 - `packages/core/src/pbs/client.ts` — `ProxmoxBackupClient` against the
   PBS API2 surface: `version()`, `listDatastores()`,
-  `listBackupGroups()`, and a `startBackup()` that deliberately throws 501
-  until backup execution is built. Auth is
+  `listBackupGroups()`, `listSnapshots()` (individual snapshots per
+  datastore, filtered by backup-type/ID), and a `startBackup()` that
+  deliberately throws 501 until backup execution is built. Auth is
   `PBSAPIToken=user@realm!token:secret` (colon separator — PVE-style `=`
   yields `invalid token name`). TLS verification is honored per-request via
   the `verifySsl` option (defaults true; `pbs.verify_ssl=false` allows
@@ -38,8 +39,10 @@ This document describes what is wired up and what remains.
 
 ## What is live (backup build-out)
 
-- `pbs_backup_schedules` + `pbs_backups` tables (migration 017): timetables
-  plus a crash-safe run state machine (PENDING → RUNNING → OK|FAILED).
+- `pbs_backup_schedules` + `pbs_backups` tables (migrations 017 + 025):
+  timetables plus a crash-safe run state machine (PENDING → RUNNING →
+  OK|FAILED); migration 025 adds `backup_id`, `restore_name`, and
+  `target_vmid` metadata for restore runs.
 - Execution runs through Proxmox VE `vzdump` (`ProxmoxClient.createBackup`,
   modes snapshot|suspend|stop); the PBS client handles reads (snapshots),
   retention pruning (`pruneSnapshots` + `pbsTaskStatus`), and its old
@@ -51,30 +54,47 @@ This document describes what is wired up and what remains.
   audit (`BACKUP_SCHEDULE_CREATED/UPDATED/DELETED`, `BACKUP_STARTED`,
   `BACKUP_FINISHED`, `BACKUP_SKIPPED`, `BACKUP_PRUNED`).
 - API (`routes/backups.ts`, `vm.manage`/`vm.read` + per-VM visibility):
-  schedule CRUD, async trigger-now and prune-now (202 + run id, 10/hour
-  rate limits, per-VM pile-up cap of 3), run history, PBS snapshots
-  (projected safe fields only).
+  schedule CRUD, async trigger-now, prune-now, and restore-from-snapshot
+  (202 + run id, 10/hour backups/prunes, 5/hour restores, per-VM pile-up cap
+  of 3), run history, and individual PBS snapshots projected to safe scalar
+  fields only (`snapshotId`, `backupId`, `backupType`, `backupTime`, `size`).
+- Restore (creates a **new** VM; the source VM is untouched):
+  - The API/core verifies the selected snapshot belongs to the source VM
+    in the configured PBS datastore at queue time.
+  - The minute ticker re-verifies global `vm.manage` permission AND per-VM
+    visibility at execution, re-checks the snapshot, resolves the PVE
+    PBS-backed storage for the datastore, allocates an unused cluster VMID
+    via `ProxmoxClient.nextId()`, and calls `POST /nodes/{node}/qemu` with
+    `archive=<storage>:backup/vm/<numeric-id>/<UTC timestamp>`, the new
+    `vmid`, and the requested `name` (the old `/qemu/{vmid}/restore`
+    endpoint does not exist). The new VMID is persisted as `target_vmid`
+    and audited. Archive volume IDs normalize both live bare numeric PBS
+    backup IDs and prefixed `vm/<id>` forms.
+  - PBS snapshot listings never expose file lists, paths, comments or
+    credentials; only safe scalars reach the browser.
 - Mass operations: `POST /backups/schedules/bulk` (one timetable across up
   to 50 VMs, per-VM results), `POST /backups/run-bulk` (queue one run per
   VM, 5/hour), and `GET /backups/overview` (one row per visible VM with
   schedule coverage, latest run, and latest snapshot from a single PBS
   groups call).
 - Web UI: Backups page (fleet overview with multi-select, presets like
-  "Nightly keep 7", bulk schedule/run actions, per-VM runs and snapshots),
-  gated on `vm.manage` like Schedules.
+  "Nightly keep 7", bulk schedule/run actions, per-VM runs/snapshots, and
+  a restore dialog that creates a new VM from a chosen snapshot), gated on
+  `vm.manage` like Schedules.
 
 ## Still to build
 
-1. Restore flows (deliberately deferred: overwriting a live VM from backup
-   is destructive and needs its own design review; snapshots are browsable
-   read-only today).
-2. PBS verify-job management and S3/offsite targets.
-3. Settings UI for PBS creds (still direct settings-row inserts).
+1. PBS verify-job management and S3/offsite targets.
+2. Settings UI for PBS creds (still direct settings-row inserts).
+3. Restore options beyond "new VM with fresh VMID and requested name"
+   (e.g. restoring into a specific node/storage, overwrite-in-place with
+   explicit destructive confirmation) and restore-progress UI beyond the
+   run history entry.
 
 ## Deliberately not done yet
 
-- No restore paths: overwriting a live VM from backup is destructive, so
-  snapshots stay browsable read-only until restore gets its own design
-  review.
+- No overwrite-in-place restore: restore always creates a new VM with a
+  fresh VMID, so a mistaken selection cannot clobber a live guest. Deleting
+  or replacing the source remains an explicit separate action.
 - No fingerprint pinning for self-signed PBS certs (currently trust-on-
   first-use via `verify_ssl=false`, same posture as the PVE client).

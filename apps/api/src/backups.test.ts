@@ -61,6 +61,23 @@ describe("PBS backup routes", () => {
     listBackupGroups: async () => [
       { "backup-id": "vm/4242", "backup-type": "vm", "backup-count": 3, "last-backup": 1700000000, files: [{ password: "must-not-leak" }], secret: "must-not-leak" },
     ],
+    listSnapshots: async (_datastore: string, query?: { type?: string; backupId?: string }) => {
+      const rows = [
+        {
+          "backup-id": "4242",
+          "backup-type": "vm",
+          "backup-time": 1700000000,
+          size: 4096,
+          files: [{ password: "must-not-leak" }],
+          comment: "must-not-leak",
+        },
+      ];
+      return rows.filter(
+        (r) =>
+          (!query?.type || r["backup-type"] === query.type) &&
+          (!query?.backupId || r["backup-id"] === query.backupId || r["backup-id"] === `vm/${query.backupId}`),
+      );
+    },
   };
 
   beforeAll(async () => {
@@ -261,8 +278,105 @@ describe("PBS backup routes", () => {
     expect(res.statusCode).toBe(200);
     const body = res.json() as { snapshots: Array<Record<string, unknown>> };
     expect(body.snapshots).toHaveLength(1);
-    expect(body.snapshots[0]).toMatchObject({ backupId: "vm/4242", backupType: "vm", backupCount: 3 });
+    expect(body.snapshots[0]).toMatchObject({
+      snapshotId: "vm:4242:1700000000",
+      backupId: "vm/4242",
+      backupType: "vm",
+      backupTime: new Date(1700000000 * 1000).toISOString(),
+      size: 4096,
+    });
     expect(JSON.stringify(body)).not.toContain("must-not-leak");
+  });
+
+  it("queues restores only for snapshots owned by the VM, with audits", async () => {
+    const op = await login(app, "op", "Operator-Pass-1!");
+    await ctx.db.query("DELETE FROM pbs_backups WHERE vm_id = $1", [vmId]);
+    const res = await app.inject({
+      method: "POST",
+      remoteAddress: "198.51.100.10",
+      url: `/api/vms/${vmId}/backups/restore`,
+      headers: auth(op),
+      payload: { snapshotId: "vm:4242:1700000000", name: "restored-api-vm" },
+    });
+    expect(res.statusCode).toBe(202);
+    const run = (res.json() as { run: Record<string, unknown> }).run;
+    expect(run).toMatchObject({
+      kind: "restore",
+      status: "PENDING",
+      backupId: "vm:4242:1700000000",
+      restoreName: "restored-api-vm",
+      datastore: "pbs-data",
+    });
+    const audit = await ctx.audit.list({ vmId, limit: 20 });
+    expect(
+      audit.some((a) => {
+        const detail = a.detail as Record<string, unknown> | null;
+        return a.event === "BACKUP_STARTED" && detail?.kind === "restore" && detail?.snapshotId === "vm:4242:1700000000";
+      }),
+    ).toBe(true);
+
+    const wrongVm = await app.inject({
+      method: "POST",
+      remoteAddress: "198.51.100.10",
+      url: `/api/vms/${vmId}/backups/restore`,
+      headers: auth(op),
+      payload: { snapshotId: "vm:9999:1700000000", name: "restored-wrong" },
+    });
+    expect(wrongVm.statusCode).toBe(400);
+    const missing = await app.inject({
+      method: "POST",
+      remoteAddress: "198.51.100.10",
+      url: `/api/vms/${vmId}/backups/restore`,
+      headers: auth(op),
+      payload: { snapshotId: "vm:4242:1700000001", name: "restored-missing" },
+    });
+    expect(missing.statusCode).toBe(404);
+    const badName = await app.inject({
+      method: "POST",
+      remoteAddress: "198.51.100.10",
+      url: `/api/vms/${vmId}/backups/restore`,
+      headers: auth(op),
+      payload: { snapshotId: "vm:4242:1700000000", name: "bad name!" },
+    });
+    expect(badName.statusCode).toBe(400);
+    await ctx.db.query("DELETE FROM pbs_backups WHERE vm_id = $1", [vmId]);
+  });
+
+  it("denies restore without vm.manage or per-VM access", async () => {
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          remoteAddress: "198.51.100.11",
+          url: `/api/vms/${vmId}/backups/restore`,
+          payload: { snapshotId: "vm:4242:1700000000", name: "restored-anon" },
+        })
+      ).statusCode,
+    ).toBe(401);
+    const alice = await login(app, "alice", "Alice-Password-1!");
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          remoteAddress: "198.51.100.11",
+          url: `/api/vms/${vmId}/backups/restore`,
+          headers: auth(alice),
+          payload: { snapshotId: "vm:4242:1700000000", name: "restored-alice" },
+        })
+      ).statusCode,
+    ).toBe(403);
+    const op = await login(app, "op", "Operator-Pass-1!");
+    const other = await ctx.vms.create({ vmid: 4245, node: "n1", name: "restore-private" });
+    await ctx.vms.setPrivacyFlag(other.id, true);
+    const denied = await app.inject({
+      method: "POST",
+      remoteAddress: "198.51.100.11",
+      url: `/api/vms/${other.id}/backups/restore`,
+      headers: auth(op),
+      payload: { snapshotId: "vm:4245:1700000000", name: "restored-private" },
+    });
+    expect(denied.statusCode).toBe(403);
+    await ctx.db.query("DELETE FROM vms WHERE id = $1", [other.id]);
   });
 
   it("returns 503 when PBS is not configured", async () => {    // The main app overrides getPbsClient with a fake, so exercise the

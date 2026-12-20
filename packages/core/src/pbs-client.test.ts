@@ -55,6 +55,26 @@ describe("ProxmoxBackupClient baseline", () => {
     expect(filtered).toHaveLength(1);
   });
 
+  it("lists individual snapshots with filters", async () => {
+    const urls: string[] = [];
+    const client = clientWith(
+      mockFetch((url) => {
+        urls.push(url);
+        if (url.includes("/snapshots?")) {
+          return { data: [{ "backup-id": "100", "backup-type": "vm", "backup-time": 1700000000 }] };
+        }
+        if (url.includes("/snapshots")) return { data: [] };
+        throw new Error(`unexpected ${url}`);
+      }),
+    );
+    await expect(client.listSnapshots("backup-pool")).resolves.toEqual([]);
+    const filtered = await client.listSnapshots("backup-pool", { type: "vm", backupId: "100" });
+    expect(filtered).toHaveLength(1);
+    expect(urls.at(-1)).toContain(
+      "/admin/datastore/backup-pool/snapshots?backup-type=vm&backup-id=100",
+    );
+  });
+
   it("uses the PBS colon separator (PVE-style = yields 'invalid token name')", async () => {
     const seen: string[] = [];
     const client = clientWith(

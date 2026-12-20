@@ -349,6 +349,8 @@ export async function backupRoutes(app: FastifyInstance, opts: { ctx: CoreContex
   );
 
   // -- Manual restore from PBS snapshot (async: queues a PENDING run) -------
+  // Restore always creates a NEW VM (fresh cluster VMID assigned by the
+  // ticker) from a snapshot owned by this VM; the source VM is untouched.
   app.post(
     "/vms/:id/backups/restore",
     { config: { rateLimit: { max: 5, timeWindow: "1 hour" } } },
@@ -368,8 +370,10 @@ export async function backupRoutes(app: FastifyInstance, opts: { ctx: CoreContex
       const run = await runRestore(
         {
           db: ctx.db,
+          vms: ctx.vms,
           users: ctx.users,
           settings: ctx.settings,
+          getPbsClient: () => ctx.getPbsClient(),
           getProxmoxClient: () => ctx.getProxmoxClient(),
           audit: ctx.audit,
           logger: ctx.logger,

@@ -48,6 +48,128 @@ export type BackupStatus = (typeof BACKUP_STATUSES)[number];
 export const MAX_ACTIVE_BACKUP_RUNS = 3;
 
 const STORAGE_PATTERN = /^[A-Za-z0-9_.-]{1,128}$/;
+const DATASTORE_PATTERN = /^[A-Za-z0-9_.-]{1,128}$/;
+const RESTORE_NAME_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const SNAPSHOT_ID_PATTERN = /^(vm|ct):([1-9]\d{0,11}):(\d{1,12})$/;
+
+export interface ParsedSnapshotId {
+  snapshotId: string;
+  backupType: string;
+  numericId: string;
+  backupId: string;
+  epoch: number;
+  timestamp: string;
+}
+
+/** PVE's PBS volume timestamp format (UTC, whole seconds, trailing Z). */
+export function pbsVolumeTimestamp(epoch: number): string {
+  return `${new Date(epoch * 1000).toISOString().slice(0, 19)}Z`;
+}
+
+/** Parse the opaque snapshot token handed to the UI (`vm:<vmid>:<epoch>`). */
+export function parseRestoreSnapshotId(raw: string): ParsedSnapshotId | null {
+  if (typeof raw !== "string") return null;
+  const match = SNAPSHOT_ID_PATTERN.exec(raw);
+  if (!match) return null;
+  const epoch = Number(match[3]);
+  if (!Number.isSafeInteger(epoch) || epoch <= 0) return null;
+  const date = new Date(epoch * 1000);
+  if (Number.isNaN(date.getTime())) return null;
+  return {
+    snapshotId: `${match[1]}:${match[2]}:${epoch}`,
+    backupType: match[1]!,
+    numericId: match[2]!,
+    backupId: `${match[1]}/${match[2]}`,
+    epoch,
+    timestamp: pbsVolumeTimestamp(epoch),
+  };
+}
+
+interface NormalizedPbsSnapshot extends ParsedSnapshotId {
+  snapshotId: string;
+  backupTime: string;
+  size: number | null;
+}
+
+/**
+ * Normalize one PBS snapshot row to safe scalars. Handles both bare numeric
+ * backup-ids (`"991"`, what live PBS 4.x returns) and prefixed ids
+ * (`"vm/991"`). File lists, comments, fingerprints and any other upstream
+ * metadata are deliberately dropped.
+ */
+export function normalizePbsSnapshot(raw: unknown): NormalizedPbsSnapshot | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const rec = raw as Record<string, unknown>;
+  const rawId = rec["backup-id"];
+  if (typeof rawId !== "string") return null;
+  let prefixedType: string | null = null;
+  let numericId: string;
+  if (/^[1-9]\d{0,11}$/.test(rawId)) {
+    numericId = rawId;
+  } else {
+    const match = /^(vm|ct)\/([1-9]\d{0,11})$/.exec(rawId);
+    if (!match) return null;
+    prefixedType = match[1]!;
+    numericId = match[2]!;
+  }
+  const recType = typeof rec["backup-type"] === "string" ? (rec["backup-type"] as string) : null;
+  if (recType !== null && recType !== "vm" && recType !== "ct") return null;
+  if (prefixedType !== null && recType !== null && prefixedType !== recType) return null;
+  const backupType = recType ?? prefixedType;
+  if (!backupType) return null;
+  const rawTime = rec["backup-time"];
+  const epoch =
+    typeof rawTime === "number"
+      ? rawTime
+      : typeof rawTime === "string" && /^\d{1,12}$/.test(rawTime)
+        ? Number(rawTime)
+        : Number.NaN;
+  if (!Number.isSafeInteger(epoch) || epoch <= 0) return null;
+  const date = new Date(epoch * 1000);
+  if (Number.isNaN(date.getTime())) return null;
+  const rawSize = rec["size"];
+  const size = typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize >= 0 ? rawSize : null;
+  return {
+    snapshotId: `${backupType}:${numericId}:${epoch}`,
+    backupId: `${backupType}/${numericId}`,
+    backupType,
+    numericId,
+    epoch,
+    timestamp: pbsVolumeTimestamp(epoch),
+    backupTime: date.toISOString(),
+    size,
+  };
+}
+
+/** Find the exact snapshot token for a VM in a PBS snapshot listing. */
+export function findRestoreSnapshot(
+  rawSnapshots: unknown[],
+  snapshotId: string,
+  vmid: number,
+): NormalizedPbsSnapshot | null {
+  const parsed = parseRestoreSnapshotId(snapshotId);
+  if (!parsed || parsed.backupType !== "vm" || parsed.numericId !== String(vmid)) return null;
+  for (const raw of rawSnapshots) {
+    const snap = normalizePbsSnapshot(raw);
+    if (!snap) continue;
+    if (snap.snapshotId === snapshotId && snap.numericId === String(vmid)) return snap;
+  }
+  return null;
+}
+
+/** PVE PBS backup volume identifier for `archive` on restore. */
+export function buildPbsArchiveVolume(
+  storage: string,
+  backupType: string,
+  numericId: string,
+  epoch: number,
+): string {
+  if (!STORAGE_PATTERN.test(storage)) throw AppError.validation("Invalid Proxmox storage ID");
+  if (backupType !== "vm" && backupType !== "ct") throw AppError.validation("Invalid backup type");
+  if (!/^[1-9]\d{0,11}$/.test(numericId)) throw AppError.validation("Invalid backup ID");
+  if (!Number.isSafeInteger(epoch) || epoch <= 0) throw AppError.validation("Invalid backup timestamp");
+  return `${storage}:backup/${backupType}/${numericId}/${pbsVolumeTimestamp(epoch)}`;
+}
 
 export interface BackupSchedule {
   id: string;
@@ -81,10 +203,12 @@ export interface BackupRun {
   createdAt: Date;
   startedAt: Date | null;
   finishedAt: Date | null;
-  /** PBS backup ID (e.g. "pbs:backup/2026-10-28T12:00:00Z") for restore runs. */
+  /** Canonical PBS snapshot ID (vm:<numeric backup-id>:<epoch>) for restore runs. */
   backupId: string | null;
   /** Desired name of the restored VM (stored while the PVE task runs). */
   restoreName: string | null;
+  /** New VMID allocated for the restore (set when the task starts). */
+  targetVmid: number | null;
 }
 
 function toSchedule(row: Record<string, unknown>): BackupSchedule {
@@ -124,6 +248,8 @@ function toRun(row: Record<string, unknown>): BackupRun {
     finishedAt: row.finished_at ? new Date(row.finished_at as string) : null,
     backupId: (row.backup_id as string | null) ?? null,
     restoreName: (row.restore_name as string | null) ?? null,
+    targetVmid:
+      row.target_vmid === null || row.target_vmid === undefined ? null : Number(row.target_vmid),
   };
 }
 
@@ -287,38 +413,63 @@ export async function createBackupRun(db: Queryable, input: BackupRunInput): Pro
 
 /**
  * Create a PENDING restore run from a PBS snapshot.
- * The restore uses Proxmox VE's built-in restore API (`POST /nodes/{node}/qemu/{vmid}/restore`).
- * The ticker (executePendingBackups / finalizeBackupRuns) handles execution and finalization
- * the same way as backup/prune runs (PENDING → RUNNING → OK|FAILED).
+ * Restore uses Proxmox VE's create endpoint (`POST /nodes/{node}/qemu`) with
+ * a fresh target VMID allocated by the ticker; the source VM is untouched.
+ * The ticker (executePendingBackups / finalizeBackupRuns) handles execution
+ * and finalization like backup/prune runs (PENDING → RUNNING → OK|FAILED).
  *
- * Security: the caller must already have vm.manage + per-VM access. This function only
- * creates the DB row — the actual Proxmox call happens in the ticker with re-auth.
+ * Security: requires global vm.manage AND per-VM visibility at queue time.
+ * The snapshot must belong to the source VM and configured PBS datastore.
  */
 export async function runRestore(
-  deps: Pick<BackupTickerDeps, "db" | "users" | "settings" | "getProxmoxClient" | "audit" | "logger">,
+  deps: Pick<
+    BackupTickerDeps,
+    "db" | "vms" | "users" | "settings" | "getPbsClient" | "getProxmoxClient" | "audit" | "logger"
+  >,
   opts: { vmId: string; backupId: string; name: string; userId: string },
 ): Promise<BackupRun> {
-  // Validate the backup ID format to prevent injection into the PVE API query param.
-  if (!/^[A-Za-z0-9._/:]+$/.test(opts.backupId)) {
-    throw AppError.validation("Invalid backup ID format");
+  const parsed = parseRestoreSnapshotId(opts.backupId);
+  if (!parsed || parsed.backupType !== "vm") {
+    throw AppError.validation("Invalid snapshot ID");
   }
-  if (opts.name.length > 128 || opts.name.trim() !== opts.name) {
-    throw AppError.validation("Restore name must be 1-128 non-whitespace characters");
+  if (typeof opts.name !== "string" || !RESTORE_NAME_PATTERN.test(opts.name)) {
+    throw AppError.validation("Restore name must be 1-128 letters, digits, underscores, or hyphens");
   }
-  // Pre-check that the user still has permission (same gate as executePendingBackups).
   const user = await deps.users.findById(opts.userId).catch(() => null);
-  if (!user || !user.active || !hasPermission(user, "vm.manage")) {
+  if (!user || !user.active) {
     throw AppError.forbidden("No permission to restore from backups");
+  }
+  if (!hasPermission(user, "vm.manage")) {
+    const effective = await resolveEffectiveAccess(deps.db, opts.userId).catch(() => null);
+    if (!effective?.permissions.has("vm.manage")) {
+      throw AppError.forbidden("No permission to restore from backups");
+    }
+  }
+  const vm = await deps.vms.requireById(opts.vmId);
+  const access = await deps.vms.visibleTo(user.id, user.roles, vm.id);
+  if (!access.allowed) throw AppError.forbidden("No access to this VM");
+  if (parsed.numericId !== String(vm.vmid)) {
+    throw AppError.validation("Selected snapshot does not belong to this VM");
+  }
+  const store = await deps.settings.getPlain("pbs.datastore");
+  if (!store || !DATASTORE_PATTERN.test(store)) {
+    throw AppError.validation("No PBS datastore configured");
+  }
+  const pbs = await deps.getPbsClient();
+  if (!pbs) throw AppError.external("PBS", "Proxmox Backup Server is not configured");
+  const snapshots = await pbs.listSnapshots(store, { type: "vm", backupId: parsed.numericId });
+  if (!findRestoreSnapshot(snapshots, parsed.snapshotId, vm.vmid)) {
+    throw AppError.notFound("Selected snapshot was not found for this VM");
   }
 
   return createBackupRun(deps.db, {
-    vmId: opts.vmId,
+    vmId: vm.id,
     kind: "restore",
     mode: "snapshot",
     storage: "",
-    datastore: null,
+    datastore: store,
     keepLast: null,
-    backupId: opts.backupId,
+    backupId: parsed.snapshotId,
     restoreName: opts.name,
     createdBy: opts.userId,
   });
@@ -345,7 +496,7 @@ export async function completeBackupRun(db: Queryable, id: string): Promise<void
 
 export interface BackupTickerDeps {
   db: Queryable;
-  vms: Pick<VmsRepository, "requireById">;
+  vms: Pick<VmsRepository, "requireById" | "visibleTo">;
   users: Pick<UsersService, "findById">;
   settings: Pick<SettingsService, "getPlain">;
   getProxmoxClient: () => Promise<ProxmoxClient>;
@@ -364,17 +515,25 @@ async function actorUsername(deps: BackupTickerDeps, userId: string | null): Pro
 }
 
 /**
- * Creator re-authorization (worker re-auth pattern): a schedule must not
- * keep firing after its owner lost access. System rows (no creator) and
- * revoked creators are skipped with an audit trail instead of running.
+ * Creator re-authorization (worker re-auth pattern): a schedule/run must not
+ * keep firing after its owner lost global permission OR access to the VM.
+ * System rows (no creator), revoked creators and owners without per-VM
+ * visibility are skipped with an audit trail instead of executing.
  */
-async function creatorMayRunBackups(deps: BackupTickerDeps, creatorId: string | null): Promise<boolean> {
+async function creatorMayManageVm(
+  deps: Pick<BackupTickerDeps, "db" | "users" | "vms">,
+  creatorId: string | null,
+  vmId: string,
+): Promise<boolean> {
   if (!creatorId) return false;
   const creator = await deps.users.findById(creatorId).catch(() => null);
   if (!creator || !creator.active) return false;
-  if (hasPermission(creator, "vm.manage")) return true;
-  const effective = await resolveEffectiveAccess(deps.db, creatorId);
-  return effective.permissions.has("vm.manage");
+  if (!hasPermission(creator, "vm.manage")) {
+    const effective = await resolveEffectiveAccess(deps.db, creatorId).catch(() => null);
+    if (!effective?.permissions.has("vm.manage")) return false;
+  }
+  const access = await deps.vms.visibleTo(creator.id, creator.roles, vmId).catch(() => ({ allowed: false }));
+  return access.allowed;
 }
 
 /** Fire every due schedule once by queueing a PENDING run (never executes inline). */
@@ -388,7 +547,7 @@ export async function runDueBackupSchedules(
   for (const schedule of schedules) {
     if (!scheduleDueNow(schedule, now)) continue;
     await deps.db.query("UPDATE pbs_backup_schedules SET last_run_at = NOW() WHERE id = $1", [schedule.id]);
-    if (!(await creatorMayRunBackups(deps, schedule.createdBy))) {
+    if (!(await creatorMayManageVm(deps, schedule.createdBy, schedule.vmId))) {
       skipped += 1;
       await deps.audit
         .record({
@@ -441,8 +600,9 @@ export async function executePendingBackups(deps: BackupTickerDeps): Promise<{ s
   for (const row of pending.rows as Array<{ id: string }>) {
     const run = await claimPendingBackupRun(deps.db, row.id);
     if (!run) continue;
+    let restoreTargetVmid: number | null = null;
     try {
-      if (!(await creatorMayRunBackups(deps, run.createdBy))) {
+      if (!(await creatorMayManageVm(deps, run.createdBy, run.vmId))) {
         throw AppError.forbidden("creator no longer authorized to run backups");
       }
       const vm = await deps.vms.requireById(run.vmId);
@@ -460,19 +620,55 @@ export async function executePendingBackups(deps: BackupTickerDeps): Promise<{ s
         const upid = await pbs.pruneSnapshots(datastore, { backupId, keepLast: run.keepLast });
         await deps.db.query("UPDATE pbs_backups SET upid = $2 WHERE id = $1", [run.id, upid]);
       } else if (run.kind === "restore") {
-        // Restore: PVE orchestrates the VM creation from the PBS snapshot.
-        // The source VM's node + backup_id are sufficient; the PVE task creates
-        // the new VM with the requested name. No PBS client needed — PVE reads
-        // the backup store directly.
-        if (!run.backupId) throw AppError.validation("Restore run missing backup ID");
+        // Restore creates a NEW VM alongside the source. Re-verify ownership
+        // at execution time (grants/datastore can change between queue and
+        // tick), allocate an unused cluster VMID, resolve the PVE PBS storage
+        // backing the datastore, and restore via POST /nodes/{node}/qemu.
+        const parsed = run.backupId ? parseRestoreSnapshotId(run.backupId) : null;
+        if (!parsed || parsed.backupType !== "vm") {
+          throw AppError.validation("Restore run has an invalid snapshot ID");
+        }
+        if (parsed.numericId !== String(vm.vmid)) {
+          throw AppError.validation("Restore snapshot does not belong to this VM");
+        }
+        if (!run.restoreName || !RESTORE_NAME_PATTERN.test(run.restoreName)) {
+          throw AppError.validation("Restore run has an invalid VM name");
+        }
+        const store = run.datastore;
+        if (!store || !DATASTORE_PATTERN.test(store)) {
+          throw AppError.validation("Restore run has no PBS datastore");
+        }
+        const pbs = await deps.getPbsClient();
+        if (!pbs) throw AppError.external("PBS", "Proxmox Backup Server is not configured");
+        const snapshots = await pbs.listSnapshots(store, { type: "vm", backupId: String(vm.vmid) });
+        const snap = findRestoreSnapshot(snapshots, parsed.snapshotId, vm.vmid);
+        if (!snap) throw AppError.validation("Selected snapshot no longer exists for this VM");
         const proxmox = await deps.getProxmoxClient();
+        const storages = await proxmox.pbsStorages();
+        const storage = storages
+          .filter((s) => s.datastore === store && STORAGE_PATTERN.test(s.storage))
+          .map((s) => s.storage)
+          .sort()[0];
+        if (!storage) {
+          throw AppError.validation(`No Proxmox PBS storage is configured for datastore ${store}`);
+        }
+        const targetVmid = await proxmox.nextId();
+        if (!Number.isSafeInteger(targetVmid) || targetVmid <= 0 || targetVmid === vm.vmid) {
+          throw AppError.external("Proxmox", "Proxmox did not return a usable target VM ID");
+        }
+        restoreTargetVmid = targetVmid;
+        const archive = buildPbsArchiveVolume(storage, snap.backupType, snap.numericId, snap.epoch);
         const upid = await proxmox.restore(vm.node, {
-          vmid: vm.vmid,
-          backup: run.backupId,
-          name: run.restoreName ?? `restored-${vm.name}`,
+          vmid: targetVmid,
+          archive,
+          name: run.restoreName,
         });
         if (!upid) throw AppError.external("Proxmox", "Restore task did not return a UPID");
-        await deps.db.query("UPDATE pbs_backups SET upid = $2 WHERE id = $1", [run.id, upid]);
+        await deps.db.query("UPDATE pbs_backups SET upid = $2, target_vmid = $3 WHERE id = $1", [
+          run.id,
+          upid,
+          targetVmid,
+        ]);
       } else {
         const proxmox = await deps.getProxmoxClient();
         const upid = await proxmox.createBackup(vm.node, { vmid: vm.vmid, storage: run.storage, mode: run.mode });
@@ -492,6 +688,8 @@ export async function executePendingBackups(deps: BackupTickerDeps): Promise<{ s
             kind: run.kind,
             mode: run.kind === "backup" ? run.mode : undefined,
             restoreName: run.kind === "restore" ? run.restoreName : undefined,
+            snapshotId: run.kind === "restore" ? run.backupId : undefined,
+            targetVmid: run.kind === "restore" ? restoreTargetVmid : undefined,
           },
         })
         .catch(() => undefined);
@@ -506,7 +704,14 @@ export async function executePendingBackups(deps: BackupTickerDeps): Promise<{ s
           actorUserId: run.createdBy,
           actorUsername: await actorUsername(deps, run.createdBy),
           vmId: run.vmId,
-          detail: { runId: run.id, scheduleId: run.scheduleId, kind: run.kind, result: "failed", error: message },
+          detail: {
+            runId: run.id,
+            scheduleId: run.scheduleId,
+            kind: run.kind,
+            result: "failed",
+            error: message,
+            ...(run.kind === "restore" ? { snapshotId: run.backupId, targetVmid: run.targetVmid } : {}),
+          },
         })
         .catch(() => undefined);
     }
@@ -555,7 +760,16 @@ export async function finalizeBackupRuns(deps: BackupTickerDeps): Promise<{ fini
             actorUserId: run.createdBy,
             actorUsername: await actorUsername(deps, run.createdBy),
             vmId: run.vmId,
-            detail: { runId: run.id, scheduleId: run.scheduleId, kind: run.kind, result: "ok", status: statusDetail },
+            detail: {
+              runId: run.id,
+              scheduleId: run.scheduleId,
+              kind: run.kind,
+              result: "ok",
+              status: statusDetail,
+              ...(run.kind === "restore"
+                ? { snapshotId: run.backupId, targetVmid: run.targetVmid, restoreName: run.restoreName }
+                : {}),
+            },
           })
           .catch(() => undefined);
         // Retention: chain a prune run after a successful backup when the
@@ -590,7 +804,14 @@ export async function finalizeBackupRuns(deps: BackupTickerDeps): Promise<{ fini
           actorUserId: run.createdBy,
           actorUsername: await actorUsername(deps, run.createdBy),
           vmId: run.vmId,
-          detail: { runId: run.id, scheduleId: run.scheduleId, kind: run.kind, result: "failed", error: message },
+          detail: {
+            runId: run.id,
+            scheduleId: run.scheduleId,
+            kind: run.kind,
+            result: "failed",
+            error: message,
+            ...(run.kind === "restore" ? { snapshotId: run.backupId, targetVmid: run.targetVmid } : {}),
+          },
         })
         .catch(() => undefined);
       // Failed backups page admins and the owner: silent backup rot is how
@@ -647,10 +868,14 @@ export async function runBackupPass(
 }
 
 export interface BackupSnapshot {
+  /** Opaque restore token: `<backupType>:<numeric backup-id>:<epoch seconds>`. */
+  snapshotId: string;
+  /** Canonical PBS group id (`vm/<vmid>`). */
   backupId: string;
-  backupType: string | null;
-  backupCount: number | null;
-  lastBackup: string | null;
+  backupType: string;
+  /** ISO-8601 UTC snapshot timestamp. */
+  backupTime: string;
+  size: number | null;
 }
 
 export interface VmSnapshotMatch {
@@ -789,7 +1014,11 @@ export async function getBackupOverview(
   });
 }
 
-/** Snapshots for one VM, projected to safe scalars (no credentials, no paths). */
+/**
+ * Individual restorable snapshots for one VM, projected to safe scalars
+ * (no file lists, comments, paths or credentials). Rows are normalized from
+ * both bare numeric and prefixed PBS backup-ids.
+ */
 export async function listVmSnapshots(
   deps: Pick<BackupTickerDeps, "db" | "vms" | "settings" | "getPbsClient">,
   vmId: string,
@@ -800,24 +1029,23 @@ export async function listVmSnapshots(
   if (!pbs) throw AppError.external("PBS", "Proxmox Backup Server is not configured");
   const store = datastore ?? (await deps.settings.getPlain("pbs.datastore"));
   if (!store) throw AppError.validation("No PBS datastore configured");
-  const groups = await pbs.listBackupGroups(store);
+  if (!DATASTORE_PATTERN.test(store)) throw AppError.validation("Invalid PBS datastore");
+  const raw = await pbs.listSnapshots(store, { type: "vm", backupId: String(vm.vmid) });
   const out: BackupSnapshot[] = [];
-  for (const g of groups.slice(0, 200)) {
-    if (typeof g !== "object" || g === null) continue;
-    const rec = g as Record<string, unknown>;
-    if (!groupBelongsToVm(rec, vm.vmid)) continue;
-    const last = rec["last-backup"];
+  const seen = new Set<string>();
+  for (const item of raw.slice(0, 500)) {
+    const snap = normalizePbsSnapshot(item);
+    if (!snap || snap.backupType !== "vm" || snap.numericId !== String(vm.vmid)) continue;
+    if (seen.has(snap.snapshotId)) continue;
+    seen.add(snap.snapshotId);
     out.push({
-      backupId: String(rec["backup-id"]),
-      backupType: typeof rec["backup-type"] === "string" ? (rec["backup-type"] as string) : null,
-      backupCount: typeof rec["backup-count"] === "number" ? (rec["backup-count"] as number) : null,
-      lastBackup:
-        typeof last === "number"
-          ? new Date(last * 1000).toISOString()
-          : typeof last === "string"
-            ? last
-            : null,
+      snapshotId: snap.snapshotId,
+      backupId: snap.backupId,
+      backupType: snap.backupType,
+      backupTime: snap.backupTime,
+      size: snap.size,
     });
   }
+  out.sort((a, b) => b.backupTime.localeCompare(a.backupTime) || b.snapshotId.localeCompare(a.snapshotId));
   return out;
 }

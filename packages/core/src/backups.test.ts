@@ -18,6 +18,7 @@ import {
   getBackupOverview,
   matchSnapshotsToVms,
   resolveVmBackupId,
+  runRestore,
   type CoreContext,
   type LocalConfig,
   type BackupTickerDeps,
@@ -57,12 +58,25 @@ describe("PBS backup service", () => {
   let creatorId: string;
   let vmId: string;
   const proxmoxCalls: string[] = [];
+  const restoreCalls: Array<{ node: string; opts: Record<string, unknown> }> = [];
+  const snapshotQueries: Array<{ datastore: string; query?: { type?: string; backupId?: string } }> = [];
+  let nextIdToReturn = 1200;
+  let pvePbsStorages: Array<{ storage: string; datastore: string | null }> = [
+    { storage: "pbs-store", datastore: "pbs-data" },
+  ];
   let taskResult: { status: string; exitstatus: string | null } = { status: "stopped", exitstatus: "OK" };
   const fakeProxmox = {
     createBackup: async (node: string, opts: Record<string, unknown>) => {
       proxmoxCalls.push(`backup:${node}:${opts.vmid}:${opts.storage}:${opts.mode}`);
       return "UPID:backup:001";
     },
+    restore: async (node: string, opts: Record<string, unknown>) => {
+      restoreCalls.push({ node, opts });
+      proxmoxCalls.push(`restore:${node}:${opts.vmid}:${opts.archive}:${opts.name}`);
+      return "UPID:restore:001";
+    },
+    pbsStorages: async () => pvePbsStorages,
+    nextId: async () => nextIdToReturn,
     taskStatus: async () => ({ ...taskResult }),
   };
   const pbsCalls: string[] = [];
@@ -79,6 +93,27 @@ describe("PBS backup service", () => {
       { "backup-id": "991", "backup-type": "vm", "backup-count": 3, "last-backup": 1700000001 },
       { "backup-id": "992", "backup-type": "ct", "backup-count": 9, "last-backup": 1700000002 },
     ],
+    listSnapshots: async (datastore: string, query?: { type?: string; backupId?: string }) => {
+      snapshotQueries.push({ datastore, query });
+      const rows = [
+        {
+          "backup-id": "vm/9999",
+          "backup-type": "vm",
+          "backup-time": 1700000000,
+          size: 1024,
+          files: [{ filename: "qemu-server.conf", password: "should-never-leak" }],
+          comment: "secret-comment",
+        },
+        { "backup-id": "991", "backup-type": "vm", "backup-time": 1700000001, size: 2048 },
+        { "backup-id": "992", "backup-type": "ct", "backup-time": 1700000002 },
+      ];
+      const numeric = (id: string) => (id.includes("/") ? id.split("/")[1]! : id);
+      return rows.filter(
+        (r) =>
+          (!query?.type || r["backup-type"] === query.type) &&
+          (!query?.backupId || numeric(r["backup-id"]) === numeric(query.backupId)),
+      );
+    },
   };
 
   function deps(): BackupTickerDeps {
@@ -303,12 +338,19 @@ describe("PBS backup service", () => {
   });
 
   it("projects snapshots to safe scalars only", async () => {
-    // Point the VM at vmid 9999 so the fixture group matches.
+    // Point the VM at vmid 9999 so the fixture snapshot matches.
     await ctx.db.query("UPDATE vms SET vmid = 9999 WHERE id = $1", [vmId]);
     const snaps = await listVmSnapshots(deps(), vmId);
     expect(snaps).toHaveLength(1);
-    expect(snaps[0]).toMatchObject({ backupId: "vm/9999", backupType: "vm", backupCount: 2 });
+    expect(snaps[0]).toMatchObject({
+      snapshotId: "vm:9999:1700000000",
+      backupId: "vm/9999",
+      backupType: "vm",
+      backupTime: new Date(1700000000 * 1000).toISOString(),
+      size: 1024,
+    });
     expect(JSON.stringify(snaps)).not.toContain("should-never-leak");
+    expect(JSON.stringify(snaps)).not.toContain("secret-comment");
     await ctx.db.query("UPDATE vms SET vmid = 991 WHERE id = $1", [vmId]);
   });
 
@@ -354,10 +396,17 @@ describe("PBS backup service", () => {
   });
 
   it("lists bare-id snapshots and fails prunes with no snapshots honestly", async () => {
-    // vmId currently points at vmid 991 -> bare "991" group in the fixture.
+    // vmId currently points at vmid 991 -> bare "991" snapshot in the fixture.
     const snaps = await listVmSnapshots(deps(), vmId);
     expect(snaps).toHaveLength(1);
-    expect(snaps[0]).toMatchObject({ backupId: "991", backupType: "vm", backupCount: 3 });
+    expect(snaps[0]).toMatchObject({
+      snapshotId: "vm:991:1700000001",
+      backupId: "vm/991",
+      backupType: "vm",
+      backupTime: new Date(1700000001 * 1000).toISOString(),
+      size: 2048,
+    });
+    expect(snapshotQueries.at(-1)).toMatchObject({ datastore: "pbs-data", query: { type: "vm", backupId: "991" } });
     // Point at a vmid with no group at all: prune resolves nothing and the
     // run fails with an honest validation error, never a blind PBS call.
     await ctx.db.query("UPDATE vms SET vmid = 4242 WHERE id = $1", [vmId]);
@@ -372,6 +421,170 @@ describe("PBS backup service", () => {
     expect(failed.status).toBe("FAILED");
     expect(failed.error).toMatch(/No snapshots found/);
     await ctx.db.query("UPDATE vms SET vmid = 991 WHERE id = $1", [vmId]);
+    await ctx.db.query("DELETE FROM pbs_backups WHERE vm_id = $1", [vmId]);
+  });
+
+  it("queues restores only for snapshots owned by the VM", async () => {
+    await ctx.db.query("DELETE FROM pbs_backups WHERE vm_id = $1", [vmId]);
+    snapshotQueries.length = 0;
+    const run = await runRestore(deps(), {
+      vmId,
+      backupId: "vm:991:1700000001",
+      name: "restored-ok",
+      userId: creatorId,
+    });
+    expect(run).toMatchObject({
+      kind: "restore",
+      status: "PENDING",
+      backupId: "vm:991:1700000001",
+      restoreName: "restored-ok",
+      datastore: "pbs-data",
+    });
+    expect(snapshotQueries.at(-1)).toMatchObject({
+      datastore: "pbs-data",
+      query: { type: "vm", backupId: "991" },
+    });
+    await expect(
+      runRestore(deps(), { vmId, backupId: "vm:991:1700000009", name: "restored-missing", userId: creatorId }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(
+      runRestore(deps(), { vmId, backupId: "vm:9999:1700000000", name: "restored-wrong-vm", userId: creatorId }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(
+      runRestore(deps(), { vmId, backupId: "vm:991:1700000001", name: "bad name!", userId: creatorId }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(
+      runRestore(deps(), { vmId, backupId: "not-a-snapshot", name: "restored-bad", userId: creatorId }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await ctx.db.query("DELETE FROM pbs_backups WHERE vm_id = $1", [vmId]);
+  });
+
+  it("executes restore into a fresh VMID with a PBS archive volume and audits it", async () => {
+    await ctx.db.query("DELETE FROM pbs_backups WHERE vm_id = $1", [vmId]);
+    restoreCalls.length = 0;
+    proxmoxCalls.length = 0;
+    nextIdToReturn = 1200;
+    pvePbsStorages = [{ storage: "pbs-store", datastore: "pbs-data" }];
+    taskResult = { status: "stopped", exitstatus: "OK" };
+    const run = await runRestore(deps(), {
+      vmId,
+      backupId: "vm:991:1700000001",
+      name: "restored-vm",
+      userId: creatorId,
+    });
+    const exec = await executePendingBackups(deps());
+    expect(exec.started).toBe(1);
+    expect(restoreCalls).toHaveLength(1);
+    expect(restoreCalls[0]).toMatchObject({
+      node: "n1",
+      opts: {
+        vmid: 1200,
+        archive: "pbs-store:backup/vm/991/2023-11-14T22:13:21Z",
+        name: "restored-vm",
+      },
+    });
+    const started = (await listBackupRuns(ctx.db, { vmId })).find((r) => r.id === run.id)!;
+    expect(started).toMatchObject({ status: "RUNNING", upid: "UPID:restore:001", targetVmid: 1200 });
+    const auditStarted = await ctx.audit.list({ vmId, limit: 20 });
+    expect(
+      auditStarted.some((a) => {
+        const detail = a.detail as Record<string, unknown> | null;
+        return (
+          a.event === "BACKUP_STARTED" &&
+          detail?.kind === "restore" &&
+          detail?.targetVmid === 1200 &&
+          detail?.snapshotId === "vm:991:1700000001"
+        );
+      }),
+    ).toBe(true);
+    const fin = await finalizeBackupRuns(deps());
+    expect(fin.finished).toBe(1);
+    const done = (await listBackupRuns(ctx.db, { vmId })).find((r) => r.id === run.id)!;
+    expect(done.status).toBe("OK");
+    const auditFinished = await ctx.audit.list({ vmId, limit: 20 });
+    expect(
+      auditFinished.some((a) => {
+        const detail = a.detail as Record<string, unknown> | null;
+        return a.event === "BACKUP_FINISHED" && detail?.kind === "restore" && detail?.targetVmid === 1200;
+      }),
+    ).toBe(true);
+    await ctx.db.query("DELETE FROM pbs_backups WHERE vm_id = $1", [vmId]);
+  });
+
+  it("fails restore execution when the snapshot no longer exists", async () => {
+    await ctx.db.query("DELETE FROM pbs_backups WHERE vm_id = $1", [vmId]);
+    const run = await createBackupRun(ctx.db, {
+      vmId,
+      kind: "restore",
+      storage: "",
+      datastore: "pbs-data",
+      backupId: "vm:991:9999999999",
+      restoreName: "restored-gone",
+      createdBy: creatorId,
+    });
+    restoreCalls.length = 0;
+    const exec = await executePendingBackups(deps());
+    expect(exec.failed).toBe(1);
+    expect(restoreCalls).toHaveLength(0);
+    const failed = (await listBackupRuns(ctx.db, { vmId })).find((r) => r.id === run.id)!;
+    expect(failed.status).toBe("FAILED");
+    expect(failed.error).toMatch(/no longer exists/i);
+    await ctx.db.query("DELETE FROM pbs_backups WHERE vm_id = $1", [vmId]);
+  });
+
+  it("fails restore when no PVE PBS storage backs the datastore", async () => {
+    await ctx.db.query("DELETE FROM pbs_backups WHERE vm_id = $1", [vmId]);
+    pvePbsStorages = [];
+    const run = await runRestore(deps(), {
+      vmId,
+      backupId: "vm:991:1700000001",
+      name: "restored-no-store",
+      userId: creatorId,
+    });
+    restoreCalls.length = 0;
+    const exec = await executePendingBackups(deps());
+    expect(exec.failed).toBe(1);
+    expect(restoreCalls).toHaveLength(0);
+    const failed = (await listBackupRuns(ctx.db, { vmId })).find((r) => r.id === run.id)!;
+    expect(failed.status).toBe("FAILED");
+    expect(failed.error).toMatch(/No Proxmox PBS storage/);
+    pvePbsStorages = [{ storage: "pbs-store", datastore: "pbs-data" }];
+    await ctx.db.query("DELETE FROM pbs_backups WHERE vm_id = $1", [vmId]);
+  });
+
+  it("denies restore queueing and execution without per-VM access", async () => {
+    await ctx.db.query("DELETE FROM pbs_backups WHERE vm_id = $1", [vmId]);
+    await ctx.vms.setPrivacyFlag(vmId, true);
+    await expect(
+      runRestore(deps(), { vmId, backupId: "vm:991:1700000001", name: "restored-private", userId: creatorId }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    const run = await createBackupRun(ctx.db, {
+      vmId,
+      kind: "restore",
+      storage: "",
+      datastore: "pbs-data",
+      backupId: "vm:991:1700000001",
+      restoreName: "restored-private",
+      createdBy: creatorId,
+    });
+    restoreCalls.length = 0;
+    const exec = await executePendingBackups(deps());
+    expect(exec.failed).toBe(1);
+    expect(restoreCalls).toHaveLength(0);
+    const failed = (await listBackupRuns(ctx.db, { vmId })).find((r) => r.id === run.id)!;
+    expect(failed.status).toBe("FAILED");
+    expect(failed.error).toMatch(/not authorized|no longer authorized/i);
+    // A direct grant restores access: queueing succeeds again.
+    await ctx.db.query("INSERT INTO vm_access (vm_id, user_id) VALUES ($1, $2)", [vmId, creatorId]);
+    const allowed = await runRestore(deps(), {
+      vmId,
+      backupId: "vm:991:1700000001",
+      name: "restored-private-granted",
+      userId: creatorId,
+    });
+    expect(allowed.status).toBe("PENDING");
+    await ctx.db.query("DELETE FROM vm_access WHERE vm_id = $1 AND user_id = $2", [vmId, creatorId]);
+    await ctx.vms.setPrivacyFlag(vmId, false);
     await ctx.db.query("DELETE FROM pbs_backups WHERE vm_id = $1", [vmId]);
   });
 

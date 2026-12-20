@@ -229,6 +229,21 @@ export class ProxmoxBackupClient {
   }
 
   /**
+   * Individual snapshots in a datastore. Each entry carries the owning
+   * group (`backup-id`, `backup-type`), the snapshot epoch (`backup-time`),
+   * and file metadata; callers MUST project only safe scalar fields and
+   * never serialize `files` or comments to tenants.
+   */
+  async listSnapshots(datastore: string, query?: { type?: string; backupId?: string }): Promise<unknown[]> {
+    const params = new URLSearchParams();
+    if (query?.type) params.set("backup-type", query.type);
+    if (query?.backupId) params.set("backup-id", query.backupId);
+    const suffix = params.size > 0 ? `?${params.toString()}` : "";
+    const result = await this.request<unknown[]>(`/admin/datastore/${encodeURIComponent(datastore)}/snapshots${suffix}`);
+    return Array.isArray(result) ? result : [];
+  }
+
+  /**
    * Kick off a backup. NOT implemented against PBS on purpose: VM backups
    * are initiated from the PVE side (vzdump toward a PBS-backed storage),
    * so execution lives in ProxmoxClient.createBackup(). This stub exists so
