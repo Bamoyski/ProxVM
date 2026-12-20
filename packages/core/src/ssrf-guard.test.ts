@@ -59,6 +59,22 @@ describe("server-destination SSRF guard", () => {
     );
   });
 
+  it("fetchWithSsrfGuard refuses non-http(s) schemes before fetching", async () => {
+    let called = false;
+    const realFetch = globalThis.fetch;
+    (globalThis as { fetch: unknown }).fetch = async () => {
+      called = true;
+      return new Response(null, { status: 200 });
+    };
+    try {
+      await expect(fetchWithSsrfGuard("file:///etc/passwd")).rejects.toThrow();
+      await expect(fetchWithSsrfGuard("ftp://192.168.1.10/x")).rejects.toThrow();
+      expect(called).toBe(false);
+    } finally {
+      (globalThis as { fetch: unknown }).fetch = realFetch;
+    }
+  });
+
   it("fetchWithSsrfGuard refuses redirects into blocked space", async () => {
     const ok = new Response("ok", {
       status: 200,
