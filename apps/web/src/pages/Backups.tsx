@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api.js";
 import { usePref } from "../prefs.js";
-import { PageHeader, Section, EmptyState, Btn, Alert, SearchInput, Field, errText } from "../ui/index.js";
+import { PageHeader, Section, EmptyState, Btn, Alert, SearchInput, Field, Dialog, errText } from "../ui/index.js";
 
 interface OverviewRow {
   vmId: string;
@@ -40,10 +40,11 @@ interface BackupRun {
 }
 
 interface Snapshot {
+  snapshotId: string;
   backupId: string;
-  backupType: string | null;
-  backupCount: number | null;
-  lastBackup: string | null;
+  backupType: string;
+  backupTime: string;
+  size: number | null;
 }
 
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -114,6 +115,12 @@ export default function Backups() {
   const [backupSearch, setBackupSearch] = usePref("backups-search", "");
   // Last-used timetable survives reloads (server still validates everything).
   const [form, setForm] = usePref("backups-form", { mode: "snapshot", storage: "", hour: "02", minute: "00", frequency: "Every day", keepLast: "7" });
+  // Restore dialog state.
+  const [restoreOpen, setRestoreOpen] = useState(false);
+  const [restoreVmName, setRestoreVmName] = usePref("backups-restore-name", "");
+  const [restoreSelectedSnapshot, setRestoreSelectedSnapshot] = useState("");
+  const [restoring, setRestoring] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
 
   const { data: overviewData } = useQuery({
     queryKey: ["backup-overview"],
@@ -246,6 +253,24 @@ export default function Backups() {
         }
       }),
     );
+
+  const submitRestore = async () => {
+    if (!focus || !restoreSelectedSnapshot || !restoreVmName.trim()) return;
+    setRestoring(true);
+    setRestoreError(null);
+    try {
+      await api(`/vms/${focus}/backups/restore`, {
+        method: "POST",
+        body: { snapshotId: restoreSelectedSnapshot, name: restoreVmName },
+      });
+      setRestoreOpen(false);
+      reload();
+    } catch (err) {
+      setRestoreError(errText(err));
+    } finally {
+      setRestoring(false);
+    }
+  };
 
   return (
     <div className="pv-page">
@@ -418,13 +443,80 @@ export default function Backups() {
               {!(runsData?.runs ?? []).length && <EmptyState title="No runs yet" body="Trigger a backup or wait for a schedule." />}
               {(snapsData?.snapshots ?? []).length > 0 && (
                 <div style={{ marginTop: 6, fontSize: "0.85rem", color: "var(--pv-text-3)" }}>
-                  Snapshots: {(snapsData?.snapshots ?? []).map((s) => s.backupId).join(", ")}
+                  <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                    <span>Snapshots:</span>
+                    <span style={{ color: "var(--pv-text)", fontSize: "0.82rem" }}>
+                      {(snapsData?.snapshots ?? []).length} restorable
+                      {(snapsData?.snapshots ?? [])[0]
+                        ? ` (latest ${new Date((snapsData?.snapshots ?? [])[0]!.backupTime).toLocaleString()})`
+                        : ""}
+                    </span>
+                    <Btn size="sm" kind="primary" onClick={() => { setRestoreError(null); setRestoreSelectedSnapshot(""); setRestoreOpen(true); }} style={{ marginLeft: "auto", fontSize: "0.8rem" }}>
+                      Restore from snapshot
+                    </Btn>
+                  </div>
                 </div>
               )}
+              {restoreError && <div style={{ marginTop: 6 }}><Alert kind="err" title="Restore failed">{restoreError}</Alert></div>}
             </Section>
           )}
         </div>
       </div>
+
+      {/* Restore dialog */}
+      {restoreOpen && (
+        <Dialog
+          title="Restore VM from PBS snapshot"
+          onClose={() => setRestoreOpen(false)}
+          footer={
+            <>
+              <Btn kind="link" onClick={() => setRestoreOpen(false)}>Cancel</Btn>
+              <Btn
+                kind="primary"
+                disabled={!restoreVmName.trim() || !restoreSelectedSnapshot || restoring}
+                onClick={() => void submitRestore()}
+              >
+                {restoring ? "Restoring…" : "Restore"}
+              </Btn>
+            </>
+          }
+        >
+          <div style={{ color: "var(--pv-text-3)", fontSize: "0.85rem", marginBottom: 8 }}>
+            This creates a <strong>new</strong> VM with a fresh VM ID from the selected snapshot. The original VM is not modified.
+          </div>
+          {restoreError && <div style={{ marginBottom: 8 }}><Alert kind="err" title="Restore failed">{restoreError}</Alert></div>}
+          {(snapsData?.snapshots ?? []).map((snap) => (
+            <div key={snap.snapshotId} style={{ display: "flex", gap: 8, alignItems: "center", padding: "6px 0", borderBottom: "1px solid var(--pv-border-soft)" }}>
+              <input
+                type="radio"
+                name="restore-snapshot"
+                value={snap.snapshotId}
+                id={`snap-${snap.snapshotId}`}
+                onChange={(e) => setRestoreSelectedSnapshot(e.target.value)}
+                checked={restoreSelectedSnapshot === snap.snapshotId}
+              />
+              <label htmlFor={`snap-${snap.snapshotId}`} style={{ flex: 1, fontSize: "0.85rem", cursor: "pointer" }}>
+                {new Date(snap.backupTime).toLocaleString()}
+                <span style={{ color: "var(--pv-text-3)", fontSize: "0.78rem", marginLeft: 8 }}>
+                  {snap.backupId}{snap.size !== null ? ` · ${Math.round(snap.size / (1024 * 1024))} MiB` : ""}
+                </span>
+              </label>
+            </div>
+          ))}
+          <div style={{ marginTop: 8 }}>
+            <Field label="Name for the new VM">
+              <input
+                className="pv-input"
+                placeholder="restored-vm-name"
+                aria-label="New VM name"
+                value={restoreVmName}
+                onChange={(e) => setRestoreVmName(e.target.value.replace(/[^A-Za-z0-9_\-]/g, ""))}
+              />
+              <div className="pv-hint">Alphanumeric, underscore, hyphen only.</div>
+            </Field>
+          </div>
+        </Dialog>
+      )}
     </div>
   );
 }

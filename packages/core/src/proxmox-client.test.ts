@@ -95,6 +95,49 @@ describe("ProxmoxClient error reporting", () => {
     expect(JSON.parse(body)).toMatchObject({ target: "pve-node-03", online: 1, "with-local-disks": 1 });
   });
 
+  it("restores via POST /nodes/{node}/qemu with archive and a fresh target VMID", async () => {
+    let seenUrl = "";
+    let body = "";
+    const client = clientWith((async (url: unknown, init?: RequestInit) => {
+      seenUrl = String(url);
+      body = String(init?.body ?? "");
+      return new Response(JSON.stringify({ data: "UPID:restore:1" }), { status: 200 });
+    }) as unknown as typeof fetch);
+    await expect(
+      client.restore("pve-node-01", {
+        vmid: 1200,
+        archive: "pbs-store:backup/vm/991/2023-11-14T22:13:21Z",
+        name: "restored-vm",
+      }),
+    ).resolves.toBe("UPID:restore:1");
+    expect(seenUrl).toContain("/api2/json/nodes/pve-node-01/qemu");
+    expect(seenUrl).not.toContain("/restore");
+    expect(JSON.parse(body)).toMatchObject({
+      vmid: 1200,
+      archive: "pbs-store:backup/vm/991/2023-11-14T22:13:21Z",
+      name: "restored-vm",
+      unique: 1,
+    });
+  });
+
+  it("projects PBS storage config to storage + datastore only (no secrets)", async () => {
+    const client = clientWith((async (url: unknown) => {
+      expect(String(url)).toContain("/api2/json/storage?type=pbs");
+      return new Response(
+        JSON.stringify({
+          data: [
+            { storage: "pbs-store", datastore: "pbs-data", username: "root@pam", password: "must-not-leak" },
+            { datastore: "orphan" },
+          ],
+        }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch);
+    const result = await client.pbsStorages();
+    expect(result).toEqual([{ storage: "pbs-store", datastore: "pbs-data" }]);
+    expect(JSON.stringify(result)).not.toContain("must-not-leak");
+  });
+
   it("returns parsed data for valid JSON responses", async () => {
     const client = clientWith((async () =>
       new Response(JSON.stringify({ data: { storage: "local-lvm" } }), { status: 200 })) as unknown as typeof fetch);
