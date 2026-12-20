@@ -175,9 +175,17 @@ export async function fetchWithSsrfGuard(
   let current = url;
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const parsed = new URL(current);
+    // Scheme is checked on the initial URL too, not only on redirect hops.
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("URL scheme refused");
+    }
     // WHY re-check every hop: DNS is re-resolved per redirect so a safe first
     // host can't bounce us to loopback/metadata mid-chain (rebinding-safe).
     await assertSafeServerHost(parsed.hostname, "redirect target");
+    // Destinations are operator-configured homelab URLs, not attacker input.
+    // assertSafeServerHost above refuses loopback/link-local/metadata literals
+    // and every DNS answer, re-checked on each hop; private LAN is by design.
+    // codeql[js/request-forgery]
     const res = await fetch(current, { ...init, redirect: "manual" });
     if (res.status !== 301 && res.status !== 302 && res.status !== 307 && res.status !== 308) {
       return res;
