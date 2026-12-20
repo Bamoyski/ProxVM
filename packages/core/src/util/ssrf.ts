@@ -182,10 +182,10 @@ export async function fetchWithSsrfGuard(
     // WHY re-check every hop: DNS is re-resolved per redirect so a safe first
     // host can't bounce us to loopback/metadata mid-chain (rebinding-safe).
     await assertSafeServerHost(parsed.hostname, "redirect target");
-    // codeql[js/request-forgery]: Destinations are operator-configured homelab
-    // URLs, not attacker-controlled input. assertSafeServerHost above refuses
-    // loopback/link-local/metadata literals and every DNS answer, re-checked on
-    // each redirect hop; private LAN ranges are permitted by design.
+    // Destinations are operator-configured homelab URLs, not attacker input.
+    // assertSafeServerHost above refuses loopback/link-local/metadata literals
+    // and every DNS answer, re-checked on each hop; private LAN is by design.
+    // codeql[js/request-forgery]
     const res = await fetch(current, { ...init, redirect: "manual" });
     if (res.status !== 301 && res.status !== 302 && res.status !== 307 && res.status !== 308) {
       return res;
