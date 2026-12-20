@@ -418,6 +418,22 @@ describe("domain migration tool", () => {
       payload: { useremail: "not-an-email" },
     });
     expect(bad.statusCode).toBe(400);
+    for (const useremail of ["a@b", "a@@b.org", "@b.org", "a@.org", "a@b.", "two words@b.org"]) {
+      const res = await app.inject({
+        method: "PUT",
+        url: "/api/domains/securly",
+        headers: authA(),
+        payload: { useremail },
+      });
+      expect(res.statusCode, useremail).toBe(400);
+    }
+    const good = await app.inject({
+      method: "PUT",
+      url: "/api/domains/securly",
+      headers: authA(),
+      payload: { useremail: "student@school.example.org" },
+    });
+    expect(good.statusCode).toBe(200);
     const denied = await app.inject({
       method: "PUT",
       url: "/api/domains/securly",

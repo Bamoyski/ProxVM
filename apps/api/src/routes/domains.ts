@@ -27,6 +27,21 @@ import {
   tunnelServiceFor,
 } from "@proxvm/core";
 
+/**
+ * Loose "looks like an email" check for the Securly watch setting.
+ * WHY linear scans instead of /^[^\s@]+@[^\s@]+\.[^\s@]+$/ : that pattern
+ * backtracks polynomially on inputs like "!@!.!.!..." (CodeQL
+ * js/polynomial-redos). Split/indexOf is O(n) and accepts the same shapes.
+ */
+function looksLikeEmail(value: string): boolean {
+  if (!value || value.length > 254 || /\s/.test(value)) return false;
+  const at = value.indexOf("@");
+  if (at <= 0 || at !== value.lastIndexOf("@")) return false;
+  const domain = value.slice(at + 1);
+  const dot = domain.indexOf(".");
+  return dot > 0 && dot < domain.length - 1;
+}
+
 const cloudflareSchema = z.object({
   apiToken: z.string().max(512).optional(),
   zoneId: z.string().min(1).max(128).optional(),
@@ -234,7 +249,7 @@ export async function domainRoutes(app: FastifyInstance, opts: { ctx: CoreContex
     const actor = await guard(request);
     const body = z.object({ useremail: z.string().max(254) }).parse(request.body);
     const clean = body.useremail.trim();
-    if (clean && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+    if (clean && !looksLikeEmail(clean)) {
       throw AppError.validation("That does not look like an email address");
     }
     if (clean) {
